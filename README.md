@@ -3,6 +3,9 @@
 STM32F407 firmware for dual-channel ADC sampling, DAC output, frequency
 measurement, LCD waveform display, touch input, and VOFA telemetry.
 
+中文入门说明见 [工程学习指南.md](工程学习指南.md)，内容包括启动流程、
+外设数据流、LCD 绘图、三种测频方法、CMSIS-DSP FFT 和动手实验。
+
 ## Directory layout
 
 ```text
@@ -53,3 +56,13 @@ A practical pipeline is ADC/DMA acquisition, preprocessing with CMSIS-DSP,
 then an INT8 model using CMSIS-NN or TensorFlow Lite Micro. Keep acquisition
 buffers in normal SRAM because DMA cannot access the STM32F407 CCM RAM. Model
 working buffers that are not used by DMA can be placed in CCM RAM.
+
+## LCD FFT display
+
+The lower LCD graph displays a 256-point CMSIS-DSP real FFT of ADC1. The input
+window has its mean removed and is multiplied by a Hann window before calling
+`arm_rfft_fast_f32`. Samples are collected by the current FreeRTOS application
+loop at a nominal 500 Hz; the peak-frequency calculation uses the measured
+256-sample time span to compensate for average task delays. For a precise and
+jitter-free frequency axis, acquisition should later be changed to a
+timer-triggered ADC DMA pipeline.

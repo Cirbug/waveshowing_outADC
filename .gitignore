@@ -1,4 +1,6 @@
 build/
+.venv/
+Training/output/
 *.bak
 # Prerequisites
 *.d
