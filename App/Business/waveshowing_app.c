@@ -41,6 +41,10 @@ static uint16_t adc2_value;                         /* 最近一次有效的 ADC
 static uint16_t lcd_adc1_wave[LCD_WAVE_POINTS];     /* LCD 时域曲线环形缓冲区。 */
 static uint16_t lcd_wave_index;                     /* 下一次写入时域缓冲的位置。 */
 static uint16_t lcd_wave_count;                     /* 当前有效时域点数。 */
+static uint16_t lcd_wave_previous_y[LCD_WAVE_POINTS]; /* 上一帧曲线的纵坐标，用于无闪烁擦除。 */
+static uint16_t lcd_wave_previous_count;            /* 上一帧实际画出的时域点数。 */
+static uint16_t fft_previous_y[SPECTRUM_BIN_COUNT]; /* 上一帧各频谱柱顶的纵坐标。 */
+static uint8_t fft_previous_valid;                  /* 是否存在一帧需要擦除的频谱。 */
 static volatile uint32_t frequency_hz;              /* TIM5 中断计算的 PA1 频率。 */
 static volatile uint32_t frequency_last_capture_tick; /* 最近捕获边沿的系统时间。 */
 static uint32_t tim5_last_capture;                  /* TIM5 上一次捕获寄存器值。 */
@@ -272,10 +276,10 @@ static void LcdDrawValues(uint16_t value1, uint16_t value2, uint32_t pa1_freq,
                           uint32_t adc1_freq, uint32_t adc2_freq)
 {
   int32_t adc_diff = (int32_t)value1 - (int32_t)value2; /* 用有符号数保存两路差值。 */
+  char touch_text[8]; /* 固定七字符的触摸状态，覆盖旧文字时不需要整块清屏。 */
 
   POINT_COLOR = BLACK;               /* 数值区使用黑色文字。 */
   BACK_COLOR = WHITE;                /* 数值区使用白色背景。 */
-  LCD_Fill(0, 22, 319, 63, WHITE);  /* 先擦除旧值，避免位数变化留下残影。 */
 
   LCD_ShowString(8, 22, 18, 12, 12, (uint8_t *)"A1"); /* ADC1 标签。 */
   LCD_ShowNum(30, 22, value1, 4, 12);                  /* 显示 ADC1 原始码。 */
@@ -295,14 +299,17 @@ static void LcdDrawValues(uint16_t value1, uint16_t value2, uint32_t pa1_freq,
 
   if (touch_state.pressed != 0U) /* 当前检测到触摸按下。 */
   {
-    LCD_ShowNum(214, 50, touch_state.x, 3, 12);                   /* 显示 x 坐标。 */
-    LCD_ShowString(234, 50, 6, 12, 12, (uint8_t *)",");         /* 坐标分隔符。 */
-    LCD_ShowNum(242, 50, touch_state.y, 3, 12);                   /* 显示 y 坐标。 */
+    /* 使用固定宽度字符串，使新坐标直接覆盖旧坐标而不闪白。 */
+    (void)snprintf(touch_text, sizeof(touch_text), "%3u,%3u",
+                   (unsigned int)(touch_state.x % 1000U),
+                   (unsigned int)(touch_state.y % 1000U));
   }
   else
   {
-    LCD_ShowString(214, 50, 48, 12, 12, (uint8_t *)"----"); /* 未按下时显示占位符。 */
+    (void)snprintf(touch_text, sizeof(touch_text), "-------"); /* 七个字符覆盖完整坐标区域。 */
   }
+
+  LCD_ShowString(214, 50, 42, 12, 12, (uint8_t *)touch_text); /* 一次重画固定大小触摸字段。 */
 }
 
 static void LcdDrawFrequency(uint16_t x, uint16_t y, uint32_t freq)
@@ -310,12 +317,12 @@ static void LcdDrawFrequency(uint16_t x, uint16_t y, uint32_t freq)
   if (freq < 100000U) /* 五位数以内直接用 Hz 显示。 */
   {
     LCD_ShowNum(x, y, freq, 5, 12);                              /* 显示整数频率值。 */
-    LCD_ShowString(x + 34U, y, 18, 12, 12, (uint8_t *)"Hz");  /* 添加 Hz 单位。 */
+    LCD_ShowString(x + 34U, y, 24, 12, 12, (uint8_t *)"Hz  "); /* 固定四字符宽度并覆盖旧单位。 */
   }
   else
   {
     LCD_ShowNum(x, y, freq / 1000U, 5, 12);                      /* 大频率换算成整数 kHz。 */
-    LCD_ShowString(x + 34U, y, 24, 12, 12, (uint8_t *)"kHz"); /* 添加 kHz 单位。 */
+    LCD_ShowString(x + 34U, y, 24, 12, 12, (uint8_t *)"kHz "); /* 固定四字符宽度并覆盖旧单位。 */
   }
 }
 
@@ -355,21 +362,29 @@ static void LcdDrawWaveFrame(uint16_t top, const char *label, uint16_t color)
 
 static void LcdDrawWaveform(uint16_t top, const uint16_t *samples, uint16_t color)
 {
-  uint16_t bottom = top + LCD_WAVE_HEIGHT - 1U;          /* 波形图底边坐标。 */
-  uint16_t right = LCD_WAVE_LEFT + LCD_WAVE_WIDTH - 1U; /* 波形图右边坐标。 */
   uint16_t start = 0U;                                   /* 逻辑上的最老样本索引。 */
   uint16_t last_x = LCD_WAVE_LEFT;                       /* 上一个点的横坐标。 */
   uint16_t last_y;                                       /* 上一个点的纵坐标。 */
 
-  /* 擦除框内旧曲线，但保留最外圈边框。 */
-  LCD_Fill(LCD_WAVE_LEFT + 1U, top + 1U, right - 1U, bottom - 1U, WHITE);
-  /* 当前只画 ADC1；保留三目表达式便于将来复用到 ADC2。 */
+  /* 用白线沿原路径擦除上一帧，避免整块填白造成明显闪烁。 */
+  if (lcd_wave_previous_count >= 2U)
+  {
+    POINT_COLOR = WHITE;
+    for (uint16_t i = 1U; i < lcd_wave_previous_count; ++i)
+    {
+      LCD_DrawLine((uint16_t)(LCD_WAVE_LEFT + i - 1U), lcd_wave_previous_y[i - 1U],
+                   (uint16_t)(LCD_WAVE_LEFT + i), lcd_wave_previous_y[i]);
+    }
+  }
+
+  /* 擦线可能经过边框和中线，因此在画新曲线前恢复图框。 */
   LcdDrawWaveFrame(top,
                    top == LCD_ADC1_TOP ? "ADC1 PA2 -> DAC1 PA4" : "ADC2 PA3 -> DAC2 PA5",
                    color);
 
   if (lcd_wave_count < 2U) /* 至少两个点才能连成一条线。 */
   {
+    lcd_wave_previous_count = 0U; /* 当前没有可供下一帧擦除的曲线。 */
     return; /* 数据不足时只保留空图框。 */
   }
 
@@ -379,6 +394,7 @@ static void LcdDrawWaveform(uint16_t top, const uint16_t *samples, uint16_t colo
   }
 
   last_y = LcdAdcToY(samples[start], top); /* 把第一个 ADC 值换成 LCD y 坐标。 */
+  lcd_wave_previous_y[0] = last_y;         /* 保存第一点供下一帧擦除。 */
   POINT_COLOR = color;                     /* 设置实际波形颜色。 */
 
   for (uint16_t i = 1U; i < lcd_wave_count; ++i) /* 从第二个点开始逐段连线。 */
@@ -388,9 +404,12 @@ static void LcdDrawWaveform(uint16_t top, const uint16_t *samples, uint16_t colo
     uint16_t y = LcdAdcToY(samples[sample_index], top);                /* ADC 值映射到高度。 */
 
     LCD_DrawLine(last_x, last_y, x, y); /* 连接前一个点与当前点。 */
+    lcd_wave_previous_y[i] = y;         /* 保存当前纵坐标供下一帧擦除。 */
     last_x = x;                         /* 当前点成为下一段的起点。 */
     last_y = y;                         /* 保存当前纵坐标。 */
   }
+
+  lcd_wave_previous_count = lcd_wave_count; /* 记录本帧实际画出的点数。 */
 }
 
 static uint16_t LcdAdcToY(uint16_t value, uint16_t top)
@@ -404,12 +423,21 @@ static uint16_t LcdAdcToY(uint16_t value, uint16_t top)
 static void LcdDrawFft(uint16_t top)
 {
   uint16_t bottom = top + LCD_FFT_HEIGHT - 1U;          /* 频谱图底边。 */
-  uint16_t right = LCD_WAVE_LEFT + LCD_WAVE_WIDTH - 1U; /* 频谱图右边。 */
   float max_magnitude = 0.0f;                           /* 用于动态归一化柱高。 */
   const float *magnitudes = SpectrumAnalyzer_GetMagnitudes(); /* 获取只读频谱数组地址。 */
 
-  LCD_Fill(LCD_WAVE_LEFT + 1U, top + 1U, right - 1U, bottom - 1U, WHITE); /* 清频谱区。 */
-  LCD_Fill(188U, top - 14U, 319U, top - 2U, WHITE); /* 清除上次峰值频率文字。 */
+  /* 只擦除上一帧存在的频谱柱，避免将整个图框瞬间刷成白色。 */
+  if (fft_previous_valid != 0U)
+  {
+    POINT_COLOR = WHITE;
+    for (uint32_t bin = 1U; bin < SPECTRUM_BIN_COUNT; ++bin)
+    {
+      uint16_t x = (uint16_t)(LCD_WAVE_LEFT + 1U
+                   + ((bin - 1U) * (LCD_WAVE_WIDTH - 3U)) / (SPECTRUM_BIN_COUNT - 2U));
+      LCD_DrawLine(x, bottom - 1U, x, fft_previous_y[bin]);
+    }
+  }
+
   LcdDrawWaveFrame(top, "ADC1 FFT", GREEN);         /* 重画频谱框和标题。 */
 
   POINT_COLOR = BLACK; /* 峰值标签使用黑色。 */
@@ -419,6 +447,7 @@ static void LcdDrawFft(uint16_t top)
   if (SpectrumAnalyzer_Process() == 0U) /* 样本不足 256 点时 FFT 不会执行。 */
   {
     LCD_ShowString(214U, top - 14U, 80U, 12U, 12U, (uint8_t *)"WAIT"); /* 提示等待。 */
+    fft_previous_valid = 0U; /* 当前没有频谱柱需要在下一帧擦除。 */
     return; /* 没有有效频谱时不画柱子。 */
   }
 
@@ -435,6 +464,7 @@ static void LcdDrawFft(uint16_t top)
 
   if (max_magnitude <= 0.0f) /* 全部频点都是 0 时不能作为除数。 */
   {
+    fft_previous_valid = 0U; /* 空频谱不记录为有效上一帧。 */
     return; /* 保持空白频谱框。 */
   }
 
@@ -449,7 +479,10 @@ static void LcdDrawFft(uint16_t top)
                                 / max_magnitude);
     uint16_t y = (uint16_t)(bottom - 1U - height); /* 从底边向上计算柱顶坐标。 */
     LCD_DrawLine(x, bottom - 1U, x, y);            /* 画一根竖直频谱柱。 */
+    fft_previous_y[bin] = y;                       /* 保存柱顶供下一帧精确擦除。 */
   }
+
+  fft_previous_valid = 1U; /* 标记当前频谱可在下一帧增量擦除。 */
 }
 
 void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
